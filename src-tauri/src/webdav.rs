@@ -668,20 +668,20 @@ fn save_conflict_snapshots(
     Ok(())
 }
 
-fn build_manifest_entry(bundle: &AccountBundle) -> Result<ManifestEntry, String> {
+fn build_manifest_entry(game: &str, bundle: &AccountBundle) -> Result<ManifestEntry, String> {
     Ok(ManifestEntry {
-        path: account_relative_path(&bundle.account.key),
+        path: account_relative_path(game, &bundle.account.key),
         updated_at: bundle.updated_at.clone(),
         content_hash: bundle_hash(bundle)?,
     })
 }
 
-fn build_manifest_from_bundles(bundles: &[AccountBundle]) -> Result<ManifestFile, String> {
+fn build_manifest_from_bundles(game: &str, bundles: &[AccountBundle]) -> Result<ManifestFile, String> {
     let mut manifest = default_manifest();
     for bundle in bundles {
         manifest
             .accounts
-            .insert(bundle.account.key.clone(), build_manifest_entry(bundle)?);
+            .insert(bundle.account.key.clone(), build_manifest_entry(game, bundle)?);
     }
     Ok(manifest)
 }
@@ -737,8 +737,31 @@ fn upsert_user_from_bundle(
     Ok(())
 }
 
-fn account_relative_path(user_key: &str) -> String {
-    format!("accounts/arknights/{}.json", user_key)
+const GAME_NAMESPACE: &str = "arknights";
+
+fn game_root_relative_path(game: &str) -> String {
+    normalize_string(game).trim_matches('/').to_string()
+}
+
+fn game_manifest_relative_path(game: &str) -> String {
+    format!("{}/manifest.json", game_root_relative_path(game))
+}
+
+fn game_accounts_dir_relative_path(game: &str) -> String {
+    format!("{}/accounts", game_root_relative_path(game))
+}
+
+fn account_relative_path(game: &str, user_key: &str) -> String {
+    format!("{}/{}.json", game_accounts_dir_relative_path(game), user_key)
+}
+
+fn is_game_account_path(game: &str, relative_path: &str) -> bool {
+    let prefix = format!("{}/", game_accounts_dir_relative_path(game));
+    let normalized = relative_path.trim().trim_start_matches('/');
+    let Some(filename) = normalized.strip_prefix(&prefix) else {
+        return false;
+    };
+    !filename.is_empty() && !filename.contains('/') && filename.ends_with(".json")
 }
 
 impl WebDavClient {
@@ -781,6 +804,14 @@ impl WebDavClient {
         } else {
             self.url_for_absolute_path(&format!("{}/{}", self.base_path, relative_path))
         }
+    }
+
+    fn root_url_path(&self) -> String {
+        let root_url = self.url_for_relative("");
+        if let Ok(url) = reqwest::Url::parse(&root_url) {
+            return url.path().trim_end_matches('/').to_string();
+        }
+        self.base_path.trim_end_matches('/').to_string()
     }
 
     async fn send(&self, method: Method, url: String) -> Result<reqwest::Response, String> {
@@ -840,11 +871,10 @@ impl WebDavClient {
         }
     }
 
-    async fn ensure_structure(&self) -> Result<(), String> {
-        let mut current = String::new();
-        for segment in self
-            .base_path
-            .trim_start_matches('/')
+    async fn ensure_relative_collection(&self, relative_dir: &str) -> Result<(), String> {
+        let mut current = self.base_path.trim_end_matches('/').to_string();
+        for segment in relative_dir
+            .trim_matches('/')
             .split('/')
             .filter(|item| !item.is_empty())
         {
@@ -852,8 +882,24 @@ impl WebDavClient {
             current.push_str(segment);
             self.ensure_collection_absolute(&current).await?;
         }
-        self.ensure_collection_absolute(&format!("{}/accounts", self.base_path))
-            .await
+        Ok(())
+    }
+
+    async fn ensure_parent_collections_relative(&self, relative_path: &str) -> Result<(), String> {
+        let trimmed = relative_path.trim().trim_start_matches('/');
+        if let Some((parent, _)) = trimmed.rsplit_once('/') {
+            if !parent.is_empty() {
+                self.ensure_relative_collection(parent).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn ensure_structure(&self, game: &str) -> Result<(), String> {
+        for path in collection_paths_for_structure(&self.base_path, game) {
+            self.ensure_collection_absolute(&path).await?;
+        }
+        Ok(())
     }
 
     async fn get_text_relative(&self, relative_path: &str) -> Result<Option<String>, String> {
@@ -867,12 +913,7 @@ impl WebDavClient {
         }
     }
 
-    async fn put_json_relative<T: Serialize>(
-        &self,
-        relative_path: &str,
-        payload: &T,
-    ) -> Result<(), String> {
-        let body = serde_json::to_string_pretty(payload).map_err(|e| e.to_string())?;
+    async fn send_put_json(&self, relative_path: &str, body: String) -> Result<StatusCode, String> {
         let response = self
             .client
             .request(Method::PUT, self.url_for_relative(relative_path))
@@ -882,15 +923,32 @@ impl WebDavClient {
             .send()
             .await
             .map_err(|e| e.to_string())?;
+        Ok(response.status())
+    }
 
-        match response.status() {
+    async fn put_json_relative<T: Serialize>(
+        &self,
+        relative_path: &str,
+        payload: &T,
+    ) -> Result<(), String> {
+        let body = serde_json::to_string_pretty(payload).map_err(|e| e.to_string())?;
+        let status = self.send_put_json(relative_path, body.clone()).await?;
+        let final_status = if status == StatusCode::CONFLICT {
+            self.ensure_parent_collections_relative(relative_path).await?;
+            self.send_put_json(relative_path, body).await?
+        } else {
+            status
+        };
+
+        match final_status {
             StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => Ok(()),
             status => Err(format!("PUT {} 失败: {}", relative_path, status)),
         }
     }
 
-    async fn load_manifest_state(&self) -> Result<ManifestLoadState, String> {
-        let Some(text) = self.get_text_relative("manifest.json").await? else {
+    async fn load_manifest_state(&self, game: &str) -> Result<ManifestLoadState, String> {
+        let manifest_path = game_manifest_relative_path(game);
+        let Some(text) = self.get_text_relative(&manifest_path).await? else {
             return Ok(ManifestLoadState::Missing);
         };
 
@@ -907,6 +965,7 @@ impl WebDavClient {
 
     async fn download_account_text_for_key(
         &self,
+        game: &str,
         user_key: &str,
         manifest: Option<&ManifestFile>,
     ) -> Result<Option<(String, String)>, String> {
@@ -916,13 +975,13 @@ impl WebDavClient {
                 let path = normalize_string(&entry.path)
                     .trim_start_matches('/')
                     .to_string();
-                if !path.is_empty() {
+                if is_game_account_path(game, &path) {
                     candidate_paths.push(path);
                 }
             }
         }
 
-        let default_path = account_relative_path(user_key);
+        let default_path = account_relative_path(game, user_key);
         if !candidate_paths.iter().any(|path| path == &default_path) {
             candidate_paths.push(default_path);
         }
@@ -936,11 +995,12 @@ impl WebDavClient {
         Ok(None)
     }
 
-    async fn scan_account_paths(&self) -> Result<Vec<String>, String> {
+    async fn scan_account_paths(&self, game: &str) -> Result<Vec<String>, String> {
+        let accounts_dir = game_accounts_dir_relative_path(game);
         let method = Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
         let response = self
             .client
-            .request(method, self.url_for_absolute_path(&format!("{}/accounts", self.base_path)))
+            .request(method, self.url_for_relative(&accounts_dir))
             .basic_auth(&self.username, Some(&self.password))
             .header("Depth", "1")
             .header("Content-Type", "application/xml; charset=utf-8")
@@ -952,27 +1012,62 @@ impl WebDavClient {
         match response.status() {
             StatusCode::OK | StatusCode::MULTI_STATUS => {
                 let xml = response.text().await.map_err(|e| e.to_string())?;
-                let mut paths = BTreeSet::new();
-                for href in extract_href_values(&xml) {
-                    let path = href_to_path(&href);
-                    let base_prefix = format!("{}/", self.base_path.trim_end_matches('/'));
-                    if !path.starts_with(&base_prefix) {
-                        continue;
-                    }
-                    let relative = path[self.base_path.trim_end_matches('/').len() + 1..]
-                        .trim()
-                        .trim_start_matches('/')
-                        .to_string();
-                    if relative.starts_with("accounts/arknights/") && relative.ends_with(".json") {
-                        paths.insert(relative);
-                    }
-                }
-                Ok(paths.into_iter().collect())
+                Ok(extract_account_paths_from_propfind(
+                    &xml,
+                    &self.root_url_path(),
+                    game,
+                ))
             }
             StatusCode::NOT_FOUND => Ok(Vec::new()),
-            status => Err(format!("扫描 accounts 目录失败: {}", status)),
+            status => Err(format!("扫描 {} 目录失败: {}", accounts_dir, status)),
         }
     }
+}
+
+fn collection_paths_for_structure(base_path: &str, game: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut current = String::new();
+    for segment in base_path
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|item| !item.is_empty())
+    {
+        current.push('/');
+        current.push_str(segment);
+        paths.push(current.clone());
+    }
+    for segment in game_accounts_dir_relative_path(game)
+        .trim_matches('/')
+        .split('/')
+        .filter(|item| !item.is_empty())
+    {
+        current.push('/');
+        current.push_str(segment);
+        paths.push(current.clone());
+    }
+    paths
+}
+
+fn extract_account_paths_from_propfind(xml: &str, root_path: &str, game: &str) -> Vec<String> {
+    let trimmed_root = root_path.trim_end_matches('/');
+    let base_prefix = format!("{}/", trimmed_root);
+    let mut paths = BTreeSet::new();
+
+    for href in extract_href_values(xml) {
+        let path = href_to_path(&href);
+        if !path.starts_with(&base_prefix) {
+            continue;
+        }
+        let relative = path[base_prefix.len()..]
+            .trim()
+            .trim_start_matches('/')
+            .to_string();
+        if is_game_account_path(game, &relative) {
+            paths.insert(relative);
+        }
+    }
+
+    paths.into_iter().collect()
 }
 
 fn href_to_path(href: &str) -> String {
@@ -1036,9 +1131,12 @@ fn extract_href_values(xml: &str) -> Vec<String> {
     result
 }
 
-async fn scan_remote_bundles(client: &WebDavClient) -> Result<Vec<AccountBundle>, String> {
+async fn scan_remote_bundles(
+    client: &WebDavClient,
+    game: &str,
+) -> Result<Vec<AccountBundle>, String> {
     let mut bundles = Vec::new();
-    for path in client.scan_account_paths().await? {
+    for path in client.scan_account_paths(game).await? {
         let Some(text) = client.get_text_relative(&path).await? else {
             continue;
         };
@@ -1051,36 +1149,39 @@ async fn scan_remote_bundles(client: &WebDavClient) -> Result<Vec<AccountBundle>
 
 async fn update_manifest_with_bundle(
     client: &WebDavClient,
+    game: &str,
     bundle: &AccountBundle,
 ) -> Result<Option<String>, String> {
-    let state = client.load_manifest_state().await?;
+    let state = client.load_manifest_state(game).await?;
     let mut warning = None;
     let mut manifest = match state {
         ManifestLoadState::Existing(manifest) => manifest,
         ManifestLoadState::Missing => {
-            let bundles = scan_remote_bundles(client).await?;
+            let bundles = scan_remote_bundles(client, game).await?;
             if bundles.is_empty() {
                 default_manifest()
             } else {
                 warning = Some("manifest.json 缺失，已按账号文件重建".into());
-                build_manifest_from_bundles(&bundles)?
+                build_manifest_from_bundles(game, &bundles)?
             }
         }
         ManifestLoadState::Invalid => {
-            let bundles = scan_remote_bundles(client).await?;
+            let bundles = scan_remote_bundles(client, game).await?;
             warning = Some("manifest.json 损坏，已按账号文件重建".into());
             if bundles.is_empty() {
                 default_manifest()
             } else {
-                build_manifest_from_bundles(&bundles)?
+                build_manifest_from_bundles(game, &bundles)?
             }
         }
     };
     manifest.schema_version = 1;
     manifest
         .accounts
-        .insert(bundle.account.key.clone(), build_manifest_entry(bundle)?);
-    client.put_json_relative("manifest.json", &manifest).await?;
+        .insert(bundle.account.key.clone(), build_manifest_entry(game, bundle)?);
+    client
+        .put_json_relative(&game_manifest_relative_path(game), &manifest)
+        .await?;
     Ok(warning)
 }
 
@@ -1105,9 +1206,10 @@ pub async fn webdav_test_connection() -> Result<Value, String> {
     let config = load_config_data()?;
     let webdav = extract_webdav_config(&config)?;
     let client = WebDavClient::new(&webdav)?;
-    client.ensure_structure().await?;
+    client.ensure_structure(GAME_NAMESPACE).await?;
 
-    let manifest = match client.load_manifest_state().await? {
+    let manifest_path = game_manifest_relative_path(GAME_NAMESPACE);
+    let manifest = match client.load_manifest_state(GAME_NAMESPACE).await? {
         ManifestLoadState::Existing(manifest) => manifest,
         ManifestLoadState::Missing => default_manifest(),
         ManifestLoadState::Invalid => {
@@ -1115,8 +1217,8 @@ pub async fn webdav_test_connection() -> Result<Value, String> {
         }
     };
 
-    client.put_json_relative("manifest.json", &manifest).await?;
-    match client.load_manifest_state().await? {
+    client.put_json_relative(&manifest_path, &manifest).await?;
+    match client.load_manifest_state(GAME_NAMESPACE).await? {
         ManifestLoadState::Existing(_) => Ok(json!({ "ok": true })),
         _ => Err("manifest.json 写入后无法再次读取".into()),
     }
@@ -1127,7 +1229,7 @@ pub async fn webdav_sync_account(user_key: Option<String>) -> Result<WebDavSyncR
     let mut config = load_config_data()?;
     let webdav = extract_webdav_config(&config)?;
     let client = WebDavClient::new(&webdav)?;
-    client.ensure_structure().await?;
+    client.ensure_structure(GAME_NAMESPACE).await?;
 
     let target_key = normalize_string(user_key.as_deref().unwrap_or(&config.current_user));
     if target_key.is_empty() || target_key == "none" {
@@ -1150,14 +1252,14 @@ pub async fn webdav_sync_account(user_key: Option<String>) -> Result<WebDavSyncR
         .unwrap_or_default();
     let has_previous_state = config.webdav_state.contains_key(&target_key);
 
-    let manifest_state = client.load_manifest_state().await?;
+    let manifest_state = client.load_manifest_state(GAME_NAMESPACE).await?;
     let manifest = match &manifest_state {
         ManifestLoadState::Existing(manifest) => Some(manifest),
         _ => None,
     };
 
     let remote_payload = client
-        .download_account_text_for_key(&target_key, manifest)
+        .download_account_text_for_key(GAME_NAMESPACE, &target_key, manifest)
         .await?;
     let remote_bundle = if let Some((_path, text)) = remote_payload.as_ref() {
         match parse_bundle_text(text) {
@@ -1291,12 +1393,12 @@ pub async fn webdav_sync_account(user_key: Option<String>) -> Result<WebDavSyncR
             final_bundle.updated_at = now.clone();
             client
                 .put_json_relative(
-                    &account_relative_path(&target_key),
+                    &account_relative_path(GAME_NAMESPACE, &target_key),
                     &bundle_to_remote_value(&final_bundle),
                 )
                 .await?;
             write_bundle_to_local_record(&target_key, &final_bundle)?;
-            match update_manifest_with_bundle(&client, &final_bundle).await {
+            match update_manifest_with_bundle(&client, GAME_NAMESPACE, &final_bundle).await {
                 Ok(warning) => {
                     manifest_updated = true;
                     if let Some(warning) = warning {
@@ -1331,13 +1433,13 @@ pub async fn webdav_sync_account(user_key: Option<String>) -> Result<WebDavSyncR
             };
             client
                 .put_json_relative(
-                    &account_relative_path(&target_key),
+                    &account_relative_path(GAME_NAMESPACE, &target_key),
                     &bundle_to_remote_value(&merged),
                 )
                 .await?;
             write_bundle_to_local_record(&target_key, &merged)?;
             upsert_user_from_bundle(&mut config, &merged, false)?;
-            match update_manifest_with_bundle(&client, &merged).await {
+            match update_manifest_with_bundle(&client, GAME_NAMESPACE, &merged).await {
                 Ok(warning) => {
                     manifest_updated = true;
                     if let Some(warning) = warning {
@@ -1391,15 +1493,15 @@ pub async fn webdav_list_restore_accounts() -> Result<Vec<WebDavRestoreAccount>,
     let config = load_config_data()?;
     let webdav = extract_webdav_config(&config)?;
     let client = WebDavClient::new(&webdav)?;
-    client.ensure_structure().await?;
+    client.ensure_structure(GAME_NAMESPACE).await?;
 
-    let manifest_state = client.load_manifest_state().await?;
+    let manifest_state = client.load_manifest_state(GAME_NAMESPACE).await?;
     let mut by_key: BTreeMap<String, AccountBundle> = BTreeMap::new();
 
     if let ManifestLoadState::Existing(manifest) = &manifest_state {
         for key in manifest.accounts.keys() {
             let Some((_path, text)) = client
-                .download_account_text_for_key(key, Some(manifest))
+                .download_account_text_for_key(GAME_NAMESPACE, key, Some(manifest))
                 .await?
             else {
                 continue;
@@ -1410,14 +1512,16 @@ pub async fn webdav_list_restore_accounts() -> Result<Vec<WebDavRestoreAccount>,
         }
     }
 
-    for bundle in scan_remote_bundles(&client).await? {
+    for bundle in scan_remote_bundles(&client, GAME_NAMESPACE).await? {
         by_key.insert(bundle.account.key.clone(), bundle);
     }
 
     let bundles: Vec<_> = by_key.into_values().collect();
     if !bundles.is_empty() {
-        let manifest = build_manifest_from_bundles(&bundles)?;
-        let _ = client.put_json_relative("manifest.json", &manifest).await;
+        let manifest = build_manifest_from_bundles(GAME_NAMESPACE, &bundles)?;
+        let _ = client
+            .put_json_relative(&game_manifest_relative_path(GAME_NAMESPACE), &manifest)
+            .await;
     }
 
     let mut result = bundles
@@ -1448,9 +1552,9 @@ pub async fn webdav_restore_accounts(keys: Vec<String>) -> Result<WebDavRestoreR
     let mut config = load_config_data()?;
     let webdav = extract_webdav_config(&config)?;
     let client = WebDavClient::new(&webdav)?;
-    client.ensure_structure().await?;
+    client.ensure_structure(GAME_NAMESPACE).await?;
 
-    let manifest_state = client.load_manifest_state().await?;
+    let manifest_state = client.load_manifest_state(GAME_NAMESPACE).await?;
     let manifest = match &manifest_state {
         ManifestLoadState::Existing(manifest) => Some(manifest),
         _ => None,
@@ -1459,7 +1563,9 @@ pub async fn webdav_restore_accounts(keys: Vec<String>) -> Result<WebDavRestoreR
     let mut restored = Vec::new();
 
     for key in selected_keys {
-        let Some((_path, text)) = client.download_account_text_for_key(&key, manifest).await?
+        let Some((_path, text)) = client
+            .download_account_text_for_key(GAME_NAMESPACE, &key, manifest)
+            .await?
         else {
             return Err(format!("远端账号文件不存在：{}", key));
         };
@@ -1525,5 +1631,111 @@ mod tests {
             output["metadata"]["customSources"][0]["baseUrl"],
             "https://s3.example.com/bucket/prefix"
         );
+    }
+
+    #[test]
+    fn test_game_scoped_webdav_paths_and_isolation() {
+        assert_eq!(
+            game_manifest_relative_path("arknights"),
+            "arknights/manifest.json"
+        );
+        assert_eq!(
+            game_accounts_dir_relative_path("arknights"),
+            "arknights/accounts"
+        );
+        assert_eq!(
+            account_relative_path("arknights", "7029478"),
+            "arknights/accounts/7029478.json"
+        );
+        assert_eq!(
+            game_manifest_relative_path("endfield"),
+            "endfield/manifest.json"
+        );
+        assert_eq!(
+            account_relative_path("endfield", "7029478"),
+            "endfield/accounts/7029478.json"
+        );
+
+        assert!(is_game_account_path(
+            "arknights",
+            "arknights/accounts/7029478.json"
+        ));
+        assert!(!is_game_account_path(
+            "arknights",
+            "endfield/accounts/7029478.json"
+        ));
+        assert!(!is_game_account_path(
+            "arknights",
+            "arknights/manifest.json"
+        ));
+        assert!(!is_game_account_path(
+            "arknights",
+            "arknights/accounts/nested/7029478.json"
+        ));
+        assert!(!is_game_account_path("arknights", "arknights/accounts/"));
+    }
+
+    #[test]
+    fn test_collection_paths_for_structure() {
+        assert_eq!(
+            collection_paths_for_structure("/arkcat", "arknights"),
+            vec!["/arkcat", "/arkcat/arknights", "/arkcat/arknights/accounts"]
+        );
+        assert_eq!(
+            collection_paths_for_structure("/sync/arkcat", "endfield"),
+            vec![
+                "/sync",
+                "/sync/arkcat",
+                "/sync/arkcat/endfield",
+                "/sync/arkcat/endfield/accounts"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extract_account_paths_from_propfind_handles_base_url_prefix_and_isolates_games() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/dav/arkcat/arknights/accounts/</d:href></d:response>
+          <d:response><d:href>/dav/arkcat/arknights/manifest.json</d:href></d:response>
+          <d:response><d:href>/dav/arkcat/arknights/accounts/7029478.json</d:href></d:response>
+          <d:response><d:href>https://dav.jianguoyun.com/dav/arkcat/arknights/accounts/123456_789.json</d:href></d:response>
+          <d:response><d:href>/dav/arkcat/endfield/accounts/7029478.json</d:href></d:response>
+        </d:multistatus>"#;
+
+        let ak_paths = extract_account_paths_from_propfind(xml, "/dav/arkcat", "arknights");
+        assert_eq!(
+            ak_paths,
+            vec![
+                "arknights/accounts/123456_789.json",
+                "arknights/accounts/7029478.json"
+            ]
+        );
+
+        let ef_paths = extract_account_paths_from_propfind(xml, "/dav/arkcat", "endfield");
+        assert_eq!(ef_paths, vec!["endfield/accounts/7029478.json"]);
+    }
+
+    #[test]
+    fn test_webdav_client_root_url_path() {
+        let client_with_prefix = WebDavClient::new(&WebDavConfigData {
+            base_url: "https://dav.jianguoyun.com/dav/".into(),
+            username: "u".into(),
+            password: "p".into(),
+            base_path: "/arkcat".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(client_with_prefix.root_url_path(), "/dav/arkcat");
+
+        let client_root = WebDavClient::new(&WebDavConfigData {
+            base_url: "https://webdav.example.com".into(),
+            username: "u".into(),
+            password: "p".into(),
+            base_path: "/arkcat".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(client_root.root_url_path(), "/arkcat");
     }
 }
