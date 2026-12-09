@@ -124,7 +124,7 @@ jobs:
         shell: bash
         run: |
           cd src-tauri/target/release
-          mv *.exe "Endfield Gacha_Portable_${{ steps.get_version.outputs.VERSION }}.exe"
+          mv *.exe "ArkCat_Portable_${{ steps.get_version.outputs.VERSION }}.exe"
 
       - name: Upload Windows Portable (windows only)
         if: matrix.platform == 'windows-latest'
@@ -134,4 +134,4 @@ jobs:
           prerelease: false
           token: ${{ secrets.GITHUB_TOKEN }}
           tag_name: ${{ steps.get_version.outputs.VERSION }}
-          files: "src-tauri/target/release/Endfield Gacha_Portable_${{ steps.get_version.outputs.VERSION }}.exe"
+          files: "src-tauri/target/release/ArkCat_Portable_${{ steps.get_version.outputs.VERSION }}.exe"
